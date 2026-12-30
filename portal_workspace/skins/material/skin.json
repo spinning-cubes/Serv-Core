@@ -1,8 +1,0 @@
-{
-  "name": "Material",
-  "version": "1.0.0",
-  "author": "Built-in",
-  "description": "Material Design 3 theme.",
-  "css": "skin.css",
-  "js": "skin.js"
-}
