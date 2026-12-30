@@ -2495,7 +2495,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         if self.path == "/update_apply":
             force = form.get("force") == "1"
             try:
-                _, msg = apply_server_update(force=force)
+                _, msg, _ = apply_server_update(force=force)
             except Exception as e:
                 msg = f"Update failed: {e}"
             self.redirect("/settings?msg=" + urllib.parse.quote(msg))
