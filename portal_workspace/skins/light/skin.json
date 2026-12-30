@@ -1,0 +1,8 @@
+{
+  "name": "Light",
+  "version": "1.0.0",
+  "author": "Built-in",
+  "description": "Classic light theme.",
+  "css": "skin.css",
+  "js": ""
+}
