@@ -15,10 +15,13 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zipfile
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,15 +31,25 @@ BASE_DIR = Path("./portal_workspace").resolve()
 ENV_PATHS = [Path("./.env").resolve(), BASE_DIR / ".env"]
 CONFIG_FILE = BASE_DIR / "apps.json"
 SKINS_CONFIG_FILE = BASE_DIR / "skins.json"
+SETTINGS_FILE = BASE_DIR / "settings.json"
+UPDATE_LOG_FILE = BASE_DIR / "logs" / "self_update.log"
 REPOS_DIR = BASE_DIR / "repos"
 PERSIST_DIR = BASE_DIR / "persistent_data"
 LOGS_DIR = BASE_DIR / "logs"
 SKINS_DIR = BASE_DIR / "skins"
 
+DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/spinning-cubes/Serv-Core/refs/heads/main/main.py"
+DEFAULT_SETTINGS = {
+    "update_url": DEFAULT_UPDATE_URL,
+    "pre_update_cmd": "",
+    "post_update_cmd": "",
+}
+
 # {app_id: [{"idx": int, "cmd": str, "cwd": str, "delay": float, "proc": Popen|None,
 #            "master_fd": int|None, "log_path": Path, "waiting": bool, "stop_event": Event}, ...]}
 PROCESSES = {}
 PROC_LOCK = threading.Lock()
+UPDATE_LOCK = threading.Lock()
 AUTH_LOCK = threading.Lock()
 VALID_SESSIONS = set()
 SESSION_SECRET = secrets.token_bytes(32)
@@ -180,10 +193,6 @@ input, textarea, select, button {
   font-family: inherit;
 }
 
-:root {
-  color-scheme: light dark;
-}
-
 nav {
   display: flex;
   flex-wrap: wrap;
@@ -315,6 +324,8 @@ def init_workspace():
         d.mkdir(parents=True, exist_ok=True)
     if not CONFIG_FILE.exists():
         CONFIG_FILE.write_text("{}", encoding="utf-8")
+    if not SETTINGS_FILE.exists():
+        save_settings(dict(DEFAULT_SETTINGS))
 
     # Sync built-in skins into SKINS_DIR
     for skin_id, bundle in BUILTIN_SKINS.items():
@@ -331,6 +342,179 @@ def init_workspace():
 
     if not SKINS_CONFIG_FILE.exists():
         save_skins_state({"active": "light"})
+
+
+def load_settings():
+    out = dict(DEFAULT_SETTINGS)
+    if not SETTINGS_FILE.exists():
+        return out
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            url = (data.get("update_url") or "").strip()
+            if url:
+                out["update_url"] = url
+            out["pre_update_cmd"] = (data.get("pre_update_cmd") or "").strip()
+            out["post_update_cmd"] = (data.get("post_update_cmd") or "").strip()
+    except Exception:
+        pass
+    return out
+
+
+def save_settings(settings):
+    out = {
+        "update_url": (settings.get("update_url") or DEFAULT_UPDATE_URL).strip() or DEFAULT_UPDATE_URL,
+        "pre_update_cmd": (settings.get("pre_update_cmd") or "").strip(),
+        "post_update_cmd": (settings.get("post_update_cmd") or "").strip(),
+    }
+    SETTINGS_FILE.write_text(json.dumps(out, indent=2), encoding="utf-8")
+
+
+def get_self_script_path():
+    return Path(__file__).resolve()
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def fetch_remote_script(url, timeout=15):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Update URL must use http or https.")
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Serv-Core-Updater/1.0", "Cache-Control": "no-cache"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read()
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Failed to fetch update: {e}") from e
+    if not data or len(data) < 200:
+        raise RuntimeError("Downloaded script appears empty or truncated.")
+    text = data.decode("utf-8", errors="replace")
+    try:
+        compile(text, "remote_main.py", "exec")
+    except SyntaxError as e:
+        raise RuntimeError(f"Downloaded script failed syntax check: {e}") from e
+    return data
+
+
+def check_for_updates(url=None):
+    settings = load_settings()
+    target_url = (url or settings["update_url"]).strip() or DEFAULT_UPDATE_URL
+    script_path = get_self_script_path()
+    local_bytes = script_path.read_bytes() if script_path.is_file() else b""
+    local_hash = sha256_bytes(local_bytes) if local_bytes else ""
+
+    remote_bytes = fetch_remote_script(target_url)
+    remote_hash = sha256_bytes(remote_bytes)
+
+    return {
+        "url": target_url,
+        "script_path": str(script_path),
+        "local_hash": local_hash,
+        "remote_hash": remote_hash,
+        "local_bytes": len(local_bytes),
+        "remote_bytes": len(remote_bytes),
+        "local_lines": local_bytes.count(b"\n") + (1 if local_bytes else 0),
+        "remote_lines": remote_bytes.count(b"\n") + (1 if remote_bytes else 0),
+        "update_available": local_hash != remote_hash,
+        "checked_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+    }
+
+
+def _run_hook_command(label, cmd, cwd, log_lines):
+    if not cmd:
+        return True
+    log_lines.append(f"[{label}] running: {cmd}")
+    proc = subprocess.run(
+        cmd,
+        shell=True,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        timeout=300,
+    )
+    if proc.stdout:
+        log_lines.append(proc.stdout.rstrip())
+    log_lines.append(f"[{label}] exit code: {proc.returncode}")
+    return proc.returncode == 0
+
+
+def apply_server_update(force=False):
+    with UPDATE_LOCK:
+        settings = load_settings()
+        url = settings["update_url"]
+        pre_cmd = settings["pre_update_cmd"]
+        post_cmd = settings["post_update_cmd"]
+        script_path = get_self_script_path()
+        work_dir = script_path.parent if script_path.parent.exists() else BASE_DIR
+        log_lines = [f"=== Self-Update @ {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())} ==="]
+        log_lines.append(f"URL: {url}")
+        log_lines.append(f"Target: {script_path}")
+
+        local_bytes = script_path.read_bytes() if script_path.is_file() else b""
+        local_hash = sha256_bytes(local_bytes) if local_bytes else ""
+
+        remote_bytes = fetch_remote_script(url)
+        remote_hash = sha256_bytes(remote_bytes)
+
+        if local_hash == remote_hash and not force:
+            log_lines.append("Already up to date (SHA-256 matches).")
+            log_text = "\n".join(log_lines)
+            UPDATE_LOG_FILE.write_text(log_text + "\n", encoding="utf-8")
+            return False, "Already up to date.", log_text
+
+        if not _run_hook_command("pre-update", pre_cmd, work_dir, log_lines):
+            log_text = "\n".join(log_lines)
+            UPDATE_LOG_FILE.write_text(log_text + "\n", encoding="utf-8")
+            return False, "Pre-update command failed; aborting update.", log_text
+
+        backup_path = script_path.with_suffix(script_path.suffix + ".bak")
+        stage_path = script_path.with_suffix(script_path.suffix + ".new")
+        try:
+            if local_bytes:
+                shutil.copy2(script_path, backup_path)
+                log_lines.append(f"[backup] saved {backup_path}")
+            stage_path.write_bytes(remote_bytes)
+            os.replace(stage_path, script_path)
+            log_lines.append(f"[update] replaced {script_path} ({local_hash[:12]} -> {remote_hash[:12]})")
+        except Exception as e:
+            if stage_path.exists():
+                stage_path.unlink(missing_ok=True)
+            log_lines.append(f"[error] failed writing update: {e}")
+            log_text = "\n".join(log_lines)
+            UPDATE_LOG_FILE.write_text(log_text + "\n", encoding="utf-8")
+            return False, f"Failed writing update: {e}", log_text
+
+        post_ok = _run_hook_command("post-update", post_cmd, work_dir, log_lines)
+        log_text = "\n".join(log_lines)
+        UPDATE_LOG_FILE.write_text(log_text + "\n", encoding="utf-8")
+
+        if not post_ok:
+            return True, "Updated main.py, but post-update command exited non-zero.", log_text
+        return True, "Updated main.py successfully.", log_text
+
+
+def read_update_log():
+    if not UPDATE_LOG_FILE.exists():
+        return ""
+    return UPDATE_LOG_FILE.read_text(encoding="utf-8", errors="replace")
+
+
+def schedule_server_restart():
+    def _do_restart():
+        time.sleep(0.5)
+        for app_id in list(PROCESSES.keys()):
+            stop_app(app_id)
+        script_path = get_self_script_path()
+        os.execv(sys.executable, [sys.executable, str(script_path)])
+
+    threading.Thread(target=_do_restart, daemon=True).start()
 
 
 def load_skins_state():
@@ -1175,6 +1359,7 @@ def nav(msg=""):
         "<a href='/ports'>Ports</a> | "
         "<a href='/logs'>Logs</a> | "
         "<a href='/skins'>Skins</a> | "
+        "<a href='/settings'>Settings</a> | "
         "<a href='/terminal'>Terminal</a>"
         f"{logout_link}"
         "</nav><hr>" + notice
@@ -1204,6 +1389,69 @@ def page(title, body, msg="", head_extra=""):
         + body
         + "</body></html>"
     )
+
+
+def render_settings(msg="", check_result=None):
+    settings = load_settings()
+    script_path = get_self_script_path()
+    local_bytes = script_path.read_bytes() if script_path.is_file() else b""
+    local_hash = sha256_bytes(local_bytes) if local_bytes else "n/a"
+
+    status_html = (
+        f"<p><b>Current script:</b> <code>{esc(script_path)}</code> "
+        f"(<code>{esc(local_hash[:16])}...</code>, {len(local_bytes)} bytes)</p>"
+    )
+
+    if check_result is not None:
+        if "error" in check_result:
+            status_html += f"<p><b>Update check error:</b> {esc(check_result['error'])}</p>"
+        else:
+            avail = "<b>UPDATE AVAILABLE</b>" if check_result["update_available"] else "Up to date"
+            status_html += (
+                "<table border='1' cellpadding='6' cellspacing='0'>"
+                f"<tr><th>Status</th><td>{avail} (checked {esc(check_result['checked_at'])})</td></tr>"
+                f"<tr><th>Local SHA-256</th><td><code>{esc(check_result['local_hash'])}</code> ({check_result['local_lines']} lines)</td></tr>"
+                f"<tr><th>Remote SHA-256</th><td><code>{esc(check_result['remote_hash'])}</code> ({check_result['remote_lines']} lines)</td></tr>"
+                "</table><br>"
+            )
+
+    update_actions = (
+        "<h2>Server Updates</h2>"
+        + status_html
+        + "<form method='post' action='/update_check' style='display:inline'>"
+        "<button type='submit'>Check for updates</button></form> "
+        "<form method='post' action='/update_apply' style='display:inline' "
+        "onsubmit=\"return confirm('Run pre-update command, replace main.py, and run post-update command?');\">"
+        "<button type='submit'>Apply update</button></form> "
+        "<form method='post' action='/update_apply' style='display:inline' "
+        "onsubmit=\"return confirm('Force re-download and re-run hooks even if hashes match?');\">"
+        "<input type='hidden' name='force' value='1'>"
+        "<button type='submit'>Force update</button></form> "
+        "<form method='post' action='/update_restart' style='display:inline' "
+        "onsubmit=\"return confirm('Restart the portal server process now?');\">"
+        "<button type='submit'>Restart Server</button></form>"
+    )
+
+    settings_form = (
+        "<hr><h2>Update Settings</h2>"
+        "<form method='post' action='/settings_save'>"
+        "<p>Update URL (raw <code>main.py</code>)<br>"
+        f"<input name='update_url' size='70' required value='{esc(settings['update_url'])}'></p>"
+        "<p>Pre-update command (runs before replacing <code>main.py</code>; abort on non-zero exit)<br>"
+        f"<input name='pre_update_cmd' size='70' placeholder='e.g. git -C /opt/serv-core stash' value='{esc(settings['pre_update_cmd'])}'></p>"
+        "<p>Post-update command (runs after replacing <code>main.py</code>)<br>"
+        f"<input name='post_update_cmd' size='70' placeholder='e.g. systemctl restart serv-core' value='{esc(settings['post_update_cmd'])}'></p>"
+        "<button type='submit'>Save Settings</button>"
+        "</form>"
+    )
+
+    log_txt = read_update_log()
+    log_html = (
+        "<hr><h2>Last Update Log</h2>"
+        f"<pre>{esc(log_txt or '(no update runs yet)')}</pre>"
+    )
+
+    return page("Settings", update_actions + settings_form + log_html, msg)
 
 
 def render_login(msg=""):
@@ -2101,6 +2349,8 @@ class PortalHandler(BaseHTTPRequestHandler):
             self.send_html(render_ports(msg))
         elif parsed.path == "/skins":
             self.send_html(render_skins(msg))
+        elif parsed.path == "/settings":
+            self.send_html(render_settings(msg))
         elif parsed.path == "/files":
             rel_path = qs.get("path", [""])[0]
             preview = qs.get("preview", [""])[0]
@@ -2223,6 +2473,38 @@ class PortalHandler(BaseHTTPRequestHandler):
         raw = raw_body.decode("utf-8")
         multi_form = urllib.parse.parse_qs(raw, keep_blank_values=True)
         form = {k: v[0] for k, v in multi_form.items()}
+
+        if self.path == "/settings_save":
+            save_settings({
+                "update_url": form.get("update_url", DEFAULT_UPDATE_URL),
+                "pre_update_cmd": form.get("pre_update_cmd", ""),
+                "post_update_cmd": form.get("post_update_cmd", ""),
+            })
+            self.redirect("/settings?msg=" + urllib.parse.quote("Settings saved."))
+            return
+
+        if self.path == "/update_check":
+            try:
+                res = check_for_updates()
+                msg = "Update available." if res["update_available"] else "Server is already up to date."
+                self.send_html(render_settings(msg, check_result=res))
+            except Exception as e:
+                self.send_html(render_settings(f"Check failed: {e}", check_result={"error": str(e)}))
+            return
+
+        if self.path == "/update_apply":
+            force = form.get("force") == "1"
+            try:
+                _, msg = apply_server_update(force=force)
+            except Exception as e:
+                msg = f"Update failed: {e}"
+            self.redirect("/settings?msg=" + urllib.parse.quote(msg))
+            return
+
+        if self.path == "/update_restart":
+            schedule_server_restart()
+            self.redirect("/settings?msg=" + urllib.parse.quote("Restarting server..."))
+            return
 
         if self.path == "/skins_activate":
             sid = sanitize_skin_id(form.get("id", ""))
